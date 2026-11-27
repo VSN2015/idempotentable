@@ -1,0 +1,12 @@
+# Rails 7.1: the component gems this gem depends on, pinned to that line.
+source "https://rubygems.org"
+
+gemspec path: ".."
+
+gem "actionpack", "~> 7.1.6"
+gem "activesupport", "~> 7.1.6"
+
+gem "json", "< 3"
+gem "rake"
+gem "rspec", "~> 3.12"
+gem "simplecov", "~> 1.2"

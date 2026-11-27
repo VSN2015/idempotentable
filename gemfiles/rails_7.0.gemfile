@@ -1,0 +1,13 @@
+# Rails 7.0: the component gems this gem depends on, pinned to that line.
+source "https://rubygems.org"
+
+gemspec path: ".."
+
+gem "actionpack", "~> 7.0.8"
+gem "activesupport", "~> 7.0.8"
+gem "concurrent-ruby", "< 1.3.5" # below 7.1 Active Support does not require "logger" itself
+
+gem "json", "< 3"
+gem "rake"
+gem "rspec", "~> 3.12"
+gem "simplecov", "~> 1.2"

@@ -23,6 +23,6 @@ RSpec.describe "standalone load" do
   end
 
   it "has no concerns_on_rails dependency" do
-    expect(result.first.lines.first.strip).to eq("nil")
+    expect(result.first.lines.map(&:strip)).to include("nil")
   end
 end

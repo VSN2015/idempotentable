@@ -2,6 +2,7 @@ require "bundler/setup"
 require "simplecov"
 SimpleCov.start { skip "/spec/" }
 
+require "active_support"
 require "active_support/testing/time_helpers"
 require "idempotentable"
 require_relative "support/fake_controller"

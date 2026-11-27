@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [ "master" ]
+    tags: [ 'v*' ]
+  pull_request:
+
+# The gemspec admits actionpack/activesupport >= 6.0, < 9 on Ruby >= 3.2, so
+# CI runs that whole range: 6.0 (the floor) through 8.1, on every released
+# Ruby. Rails 5.x is absent on purpose: it cannot run on Ruby 3.2+.
+
+jobs:
+  lint:
+    name: RuboCop
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: '3.2'
+        bundler: latest
+        bundler-cache: true
+    - name: Run RuboCop
+      run: bundle exec rubocop --format github
+
+  # gemfiles/rails_*.gemfile pins the component gems of each line, plus
+  # `concurrent-ruby < 1.3.5` below 7.1 (1.3.5 dropped its own
+  # `require "logger"`, which Active Support only started doing in 7.1).
+  test:
+    name: RSpec (Rails ${{ matrix.rails }}, Ruby ${{ matrix.ruby }})
+    runs-on: ubuntu-latest
+    # ruby-head is an early warning for the NEXT Ruby, not a supported target:
+    # a red head job is reported but never fails the run or blocks `publish`.
+    continue-on-error: ${{ matrix.ruby == 'head' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Quoted on purpose: unquoted, YAML reads 4.0 as the number 4.
+        ruby: ['3.2', '3.3', '3.4', '4.0']
+        rails: ['6.0', '6.1', '7.0', '7.1', '7.2', '8.0', '8.1']
+        include:
+          - ruby: head
+            rails: '8.1'
+    env:
+      BUNDLE_GEMFILE: gemfiles/rails_${{ matrix.rails }}.gemfile
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: ${{ matrix.ruby }}
+        bundler: latest
+        bundler-cache: true
+    - name: Run specs
+      run: bundle exec rspec
+
+  publish:
+    name: Build + Publish
+    needs: [lint, test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: '3.2'
+        bundler: latest
+        bundler-cache: true
+    - uses: rubygems/release-gem@v1
+
+    # release-gem only pushes to RubyGems. It leaves the built gem in pkg/,
+    # which is what gets attached here.
+    - name: Create GitHub release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        version="${GITHUB_REF_NAME#v}"
+
+        # Body: this version's CHANGELOG section, minus the title marker.
+        awk -v h="## ${version} (" '
+          index($0, h) == 1 { f = 1; next }
+          f && /^## / { exit }
+          f && /^<!-- title:/ { next }
+          f
+        ' CHANGELOG.md > notes.md
+        if [ ! -s notes.md ]; then
+          echo "::error::CHANGELOG.md has no '## ${version} (...)' section to release from"
+          exit 1
+        fi
+
+        # Title: "<tag> — <descriptor>" from the section's title marker. The
+        # version comes from the tag, so it cannot drift from what was released.
+        # A missing marker is cosmetic and must not fail the release.
+        descriptor=$(awk -v h="## ${version} (" '
+          index($0, h) == 1 { f = 1; next }
+          f && /^## / { exit }
+          f && sub(/^<!-- title:[[:space:]]*/, "") {
+            sub(/[[:space:]]*-->[[:space:]]*$/, ""); print; exit
+          }
+        ' CHANGELOG.md)
+        if [ -n "$descriptor" ]; then
+          title="$GITHUB_REF_NAME — $descriptor"
+        else
+          title="$GITHUB_REF_NAME"
+        fi
+
+        gh release create "$GITHUB_REF_NAME" pkg/*.gem \
+          --title "$title" \
+          --notes-file notes.md \
+          --verify-tag
