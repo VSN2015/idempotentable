@@ -13,3 +13,4 @@ module Idempotentable
     end
   end
 end
+require "idempotentable/controller"
