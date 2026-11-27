@@ -75,7 +75,11 @@ jobs:
         ruby-version: '3.2'
         bundler: latest
         bundler-cache: true
-    - uses: rubygems/release-gem@v1
+    # `owner:` (the RubyGems.org account id that owns the gem) is required by a
+    # pending trusted publisher to create a NEW gem; harmless once it exists.
+    - uses: rubygems/release-gem@v1.5.0
+      with:
+        owner: '233186'
 
     # release-gem only pushes to RubyGems. It leaves the built gem in pkg/,
     # which is what gets attached here.
