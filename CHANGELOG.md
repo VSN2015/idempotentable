@@ -1,4 +1,4 @@
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-11-27)
 <!-- title: extracted from concerns_on_rails -->
 
 Extracted from concerns_on_rails 1.36.3; behaviour unchanged.
