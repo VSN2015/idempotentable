@@ -1,0 +1,8 @@
+/.bundle/
+/coverage/
+/pkg/
+/tmp/
+*.gem
+/gemfiles/*.lock
+Gemfile.lock
+.envrc
