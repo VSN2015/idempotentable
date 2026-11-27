@@ -47,7 +47,7 @@ Idempotentable.store = -> { Rails.cache }   # a store, or a Proc called on every
 ```
 no matching rule, or no key sent (required: false)   -> action runs untouched
 required: true and key missing                       -> 400  code "idempotency_key_missing"
-key blank or longer than 255 characters              -> 400  code "idempotency_key_invalid"
+key blank, longer than 255 chars or with control chars -> 400  code "idempotency_key_invalid"
 claim won (first request)                            -> action runs; 2xx-4xx cached for ttl;
                                                         5xx / raised exception releases the claim
 retry of a completed request (same payload)          -> cached response replayed,
@@ -62,7 +62,7 @@ store unreachable (on_store_unavailable: :proceed)   -> action runs, no deduplic
 
 Cache keys are scoped as `idempotentable:<controller>#<action>:<SHA256(key)>`, so the same client key on different endpoints never collides, and any validated key is safe in any backend.
 
-Response headers: `X-Idempotency-Key` (the raw key, echoed on every keyed request), `X-Idempotency-Replayed` (`"false"` on the original run, `"true"` on a replay), `Retry-After` (409: remaining lock time; 503: 5 seconds), plus the captured `headers:` on replay.
+Response headers: `X-Idempotency-Key` (the validated key, scrubbed of invalid UTF-8 and stripped, echoed on every request that passes key validation), `X-Idempotency-Replayed` (`"false"` on the original run, `"true"` on a replay), `Retry-After` (409: remaining lock time; 503: 5 seconds), plus the captured `headers:` on replay.
 
 ## Options
 
@@ -89,11 +89,11 @@ May be called multiple times to register rules with independent options; the fir
 | `idempotency_scope` | Cache-key namespace, `"<controller>#<action>"` by default. Override it to add the principal (see notes). |
 | `idempotency_fingerprint` | SHA256 of the request params (deep-sorted, minus `controller`/`action`/`format`), used to detect key reuse with a different payload. For raw-body APIs: `Digest::SHA256.hexdigest(request.raw_post)`. |
 | `replay_idempotent_response(record)` | Sets the captured headers, renders the cached response and restores its exact `Content-Type` (so `application/problem+json` is not replayed with Rails' default charset suffix). |
-| `idempotency_error_response(message:, status:, code:)` | Single funnel for the 400/409/422 outcomes. |
+| `idempotency_error_response(message:, status:, code:)` | Single funnel for the 400/409/422/503 outcomes. |
 
 ### Rendering errors
 
-Errors render through the controller's `render_error` when it has one (any gem's, public or private), else a built-in `{ success: false, error: { message, code } }` envelope.
+Errors render through the controller's `render_error(message:, status:, code:)` when it has one (any gem's, public or private; `status` is a Symbol), else a built-in `{ success: false, error: { message, code } }` envelope.
 
 ## Store contract
 
@@ -118,8 +118,8 @@ There is no in-process default on purpose: the first keyed request raises `Argum
 - **Replayed headers are an allow-list.** Add app-specific ones (`headers: Idempotentable::DEFAULT_REPLAY_HEADERS + %w[X-Resource-Version]`) rather than widening to everything.
 - **Response bodies live in your cache for `ttl`.** Large responses consume cache memory accordingly.
 - **Rules are inherited but not shared.** `idempotency_rules` is a `class_attribute`; subclass declarations append copy-on-write and never mutate the parent.
-- **Keys are validated, then hashed.** A key must be non-blank, at most 255 characters and free of control characters (else 400); the raw key is echoed in `X-Idempotency-Key`, so CR/LF would otherwise allow header injection on Rack 2.
-- **A claim is owned by its request.** In-flight claims carry a per-request token; a request that raises, throws or ends 5xx releases the key only while it still holds its own claim, so a slow request whose `lock_ttl:` lapsed cannot wipe a retry's stored response. Ownership reads bypass Rails' request-local cache (`Idempotentable::FreshRead`). When two requests with the same key but different payloads overlap, the first to finish owns the response and the other payload's later replays get 422. Known limit: read-then-delete and read-then-write are two store round trips.
+- **Keys are validated, then hashed.** A key must be non-blank, at most 255 characters and free of control characters (else 400); the validated key is echoed in `X-Idempotency-Key`, so CR/LF would otherwise allow header injection on Rack 2.
+- **A claim is owned by its request.** In-flight claims carry a per-request token; a request that raises, throws or ends 5xx releases the key only while it still holds its own claim, so a slow request whose `lock_ttl:` lapsed cannot wipe a retry's stored response. Ownership reads bypass Rails' request-local cache (reads go to the store itself, never through the local cache). When two requests with the same key but different payloads overlap, the first to finish owns the response and the other payload's later replays get 422. Known limit: read-then-delete and read-then-write are two store round trips.
 
 ## License
 

@@ -1,6 +1,4 @@
 require "idempotentable/version"
-require "idempotentable/error_envelope"
-require "idempotentable/fresh_read"
 
 module Idempotentable
   class << self

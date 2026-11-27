@@ -186,7 +186,7 @@ RSpec.describe Idempotentable do
 
       c = instance(klass, key: "pay-1", params: { amount: 999 })
       expect(perform(c)).to eq(0)
-      expect(c.rendered[:status]).to eq(Idempotentable::ErrorEnvelope.renderable_status(:unprocessable_entity))
+      expect(c.rendered[:status]).to eq(c.send(:idempotency_renderable_status, :unprocessable_entity))
       expect(c.rendered[:json][:error][:code]).to eq("idempotency_key_reuse")
     end
 
@@ -759,6 +759,146 @@ RSpec.describe Idempotentable do
         expect { idempotent_class(store) { idempotent_actions :create, **opts } }
           .to raise_error(ArgumentError, /\AIdempotentable: /)
       end
+    end
+  end
+
+  describe "error rendering" do
+    def error_on(controller)
+      controller.send(:idempotency_error_response, message: "nope", status: :conflict, code: "idempotency_conflict")
+    end
+
+    let(:plain) { Class.new(base_class) { include Idempotentable }.new }
+
+    it "renders the inline envelope when the controller has no render_error" do
+      error_on(plain)
+
+      expect(plain.rendered).to eq(
+        json: { success: false, error: { message: "nope", code: "idempotency_conflict" } },
+        status: :conflict
+      )
+    end
+
+    it "omits a nil code from the inline envelope" do
+      plain.send(:idempotency_error_response, message: "nope", status: :conflict, code: nil)
+
+      expect(plain.rendered[:json]).to eq(success: false, error: { message: "nope" })
+    end
+
+    it "delegates to a PRIVATE render_error" do
+      c = Class.new(base_class) do
+        include Idempotentable
+
+        attr_reader :delegated
+
+        private
+
+        def render_error(**kwargs)
+          @delegated = kwargs
+        end
+      end.new
+
+      error_on(c)
+
+      expect(c.delegated).to eq(message: "nope", code: "idempotency_conflict", status: :conflict)
+      expect(c.rendered).to be_nil
+    end
+
+    it "works with a render_error taking exactly message:, code:, status:" do
+      c = Class.new(base_class) do
+        include Idempotentable
+
+        attr_reader :delegated
+
+        def render_error(message:, code:, status:)
+          @delegated = [message, code, status]
+        end
+      end.new
+
+      expect { error_on(c) }.not_to raise_error
+      expect(c.delegated).to eq(["nope", "idempotency_conflict", :conflict])
+    end
+
+    describe "status rename" do
+      it "renames Rack 3.1+ symbols the running Rack no longer lists and leaves the rest alone" do
+        stub_const("Rack::Utils::SYMBOL_TO_STATUS_CODE",
+                   { bad_request: 400, conflict: 409, unprocessable_content: 422,
+                     content_too_large: 413, uri_too_long: 414 }.freeze)
+
+        expect(plain.send(:idempotency_renderable_status, :unprocessable_entity)).to eq(:unprocessable_content)
+        expect(plain.send(:idempotency_renderable_status, :payload_too_large)).to eq(:content_too_large)
+        expect(plain.send(:idempotency_renderable_status, :request_entity_too_large)).to eq(:content_too_large)
+        expect(plain.send(:idempotency_renderable_status, :request_uri_too_long)).to eq(:uri_too_long)
+        [:bad_request, :conflict, 422, "422", :unprocessable_content].each do |status|
+          expect(plain.send(:idempotency_renderable_status, status)).to eq(status)
+        end
+      end
+
+      it "keeps the old symbol while the running Rack still lists it" do
+        stub_const("Rack::Utils::SYMBOL_TO_STATUS_CODE", { unprocessable_entity: 422, bad_request: 400 }.freeze)
+
+        expect(plain.send(:idempotency_renderable_status, :unprocessable_entity)).to eq(:unprocessable_entity)
+      end
+
+      it "hands render a Rack-clean status from the inline branch" do
+        plain.send(:idempotency_error_response, message: "x", status: :unprocessable_entity, code: "x")
+
+        status = plain.rendered[:status]
+        expect(status.is_a?(Integer) || Rack::Utils::SYMBOL_TO_STATUS_CODE.key?(status)).to be(true)
+      end
+    end
+  end
+
+  describe "ownership reads" do
+    let(:reader) { Class.new(base_class) { include Idempotentable }.new }
+
+    it "reads straight from a store without a local cache" do
+      store = Class.new { def read(key) = "v:#{key}" }.new
+
+      expect(reader.send(:idempotency_fresh_read, store, "k")).to eq("v:k")
+    end
+
+    it "reads inside with_local_cache when the store has one" do
+      store = Class.new do
+        attr_reader :inside_on_read
+
+        def with_local_cache
+          @inside = true
+          yield
+        ensure
+          @inside = false
+        end
+
+        def read(_key)
+          @inside_on_read = @inside
+          "fresh"
+        end
+      end.new
+
+      expect(reader.send(:idempotency_fresh_read, store, "k")).to eq("fresh")
+      expect(store.inside_on_read).to be(true)
+    end
+  end
+
+  describe "constant hygiene" do
+    # A bare ErrorEnvelope/FreshRead inside an including controller must reach the
+    # app's top-level constant (and Zeitwerk), never a gem-internal one.
+    it "defines no ErrorEnvelope/FreshRead inside the included module" do
+      expect(Idempotentable.const_defined?(:ErrorEnvelope, false)).to be(false)
+      expect(Idempotentable.const_defined?(:FreshRead, false)).to be(false)
+    end
+
+    it "lets an including controller see the app's own top-level constants" do
+      app_envelope = stub_const("ErrorEnvelope", Class.new)
+      app_fresh = stub_const("FreshRead", Class.new)
+      c = Class.new(base_class) do
+        include Idempotentable
+
+        def envelope = ErrorEnvelope
+        def fresh = FreshRead
+      end.new
+
+      expect(c.envelope).to equal(app_envelope)
+      expect(c.fresh).to equal(app_fresh)
     end
   end
 end

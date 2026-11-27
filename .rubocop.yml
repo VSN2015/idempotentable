@@ -41,8 +41,8 @@ Metrics/BlockLength:
   Exclude:
     - 'spec/**/*'
 
-# Configuration macros (e.g. sequenceable_by) expose many self-documenting
-# keyword options; counting them adds noise without the positional-arg risk.
+# `idempotent_actions` exposes many self-documenting keyword options;
+# counting them adds noise without the positional-arg risk.
 Metrics/ParameterLists:
   CountKeywordArgs: false
 
@@ -54,16 +54,7 @@ Lint/AmbiguousBlockAssociation:
   Exclude:
     - 'spec/**/*'
 
-# Specs intentionally define test model constants inside before blocks; see CLAUDE.md.
+# Specs intentionally define test model constants inside before blocks.
 Lint/ConstantDefinitionInBlock:
   Exclude:
     - 'spec/**/*'
-
-# `is_soft_deleted?` / `is_really_deleted?` are part of the gem's public API.
-Naming/PredicatePrefix:
-  Enabled: false
-
-# Bang commands (soft_delete!, reset_failed_attempts!) return success booleans
-# by gem convention; they are commands, not predicates.
-Naming/PredicateMethod:
-  AllowBangMethods: true

@@ -3,8 +3,6 @@ require "active_support/core_ext/class/attribute"
 require "digest"
 require "json"
 require "securerandom"
-require "idempotentable/error_envelope"
-require "idempotentable/fresh_read"
 
 # Stripe-style `Idempotency-Key` support for mutating endpoints, with a
 # store-agnostic, injectable backend. The first request with a key executes
@@ -70,6 +68,19 @@ module Idempotentable
   STORE_UNAVAILABLE_POLICIES = %i[reject proceed].freeze
   # Seconds a client is told to wait after a 503 idempotency_store_unavailable.
   STORE_UNAVAILABLE_RETRY_AFTER = 5
+
+  # Rack 3.1+ renamed these status phrases (422 became "Unprocessable
+  # Content"), and `Rack::Utils.status_code` warns "Status code
+  # :unprocessable_entity is deprecated" on EVERY call for the old names.
+  # Rails >= 8.1 rewrites them before calling Rack for exactly that reason;
+  # `idempotency_renderable_status` mirrors it for Rails 7.1-8.0 on Rack >= 3.1.
+  # (Rack's own obsolete-symbol table is private_constant, so it cannot be consulted.)
+  IDEMPOTENCY_RENAMED_STATUS_SYMBOLS = {
+    unprocessable_entity: :unprocessable_content,
+    request_entity_too_large: :content_too_large,
+    payload_too_large: :content_too_large,
+    request_uri_too_long: :uri_too_long
+  }.freeze
 
   included do
     class_attribute :idempotency_rules, instance_accessor: false, default: []
@@ -199,15 +210,48 @@ module Idempotentable
     result
   end
 
-  # Single funnel for all error outcomes. Uses Respondable's render_error
-  # when available, otherwise the same inline envelope as Throttleable.
+  # Single funnel for all error outcomes. Uses the controller's render_error
+  # when present, otherwise an inline `{ success: false, error: { message, code } }` body.
   def idempotency_error_response(message:, status:, code:)
     return unless respond_to?(:response) && response
 
-    ErrorEnvelope.render(self, message: message, status: status, code: code)
+    # respond_to?(..., true) because render_error is very often private (the
+    # idiomatic way to keep a helper from becoming a routable action) or a
+    # helper_method; a public-only check would silently skip it.
+    if respond_to?(:render_error, true)
+      send(:render_error, message: message, code: code, status: status)
+    else
+      error = { message: message }
+      error[:code] = code if code
+      render(json: { success: false, error: error }, status: idempotency_renderable_status(status))
+    end
   end
 
   private
+
+  # The status to hand to `render`: a renamed symbol the running Rack no longer
+  # lists becomes its new name; everything else (an Integer, a symbol Rack
+  # knows -- all of them on Rack < 3.1, where the NEW name would raise) is
+  # returned untouched.
+  def idempotency_renderable_status(status)
+    return status unless status.is_a?(Symbol) && IDEMPOTENCY_RENAMED_STATUS_SYMBOLS.key?(status)
+    return status unless defined?(::Rack::Utils::SYMBOL_TO_STATUS_CODE)
+    return status if ::Rack::Utils::SYMBOL_TO_STATUS_CODE.key?(status)
+
+    IDEMPOTENCY_RENAMED_STATUS_SYMBOLS.fetch(status)
+  end
+
+  # Reads a store key from the store itself, never from Rails' request-local cache.
+  # With ActiveSupport::Cache::Strategy::LocalCache active (the LocalCache middleware
+  # wraps every request over Rails.cache on Redis/Memcache) a claim this request wrote
+  # with `unless_exist:` can sit in that cache; reading it back after its TTL expired
+  # remotely evicts the entry via `delete_entry`, which deletes the REMOTE key — a newer
+  # request's record. A temporary local store makes the read miss locally and hit the remote.
+  def idempotency_fresh_read(store, key)
+    return store.read(key) unless store.respond_to?(:with_local_cache)
+
+    store.with_local_cache { store.read(key) }
+  end
 
   def idempotency_rule_for_action
     action = respond_to?(:action_name) ? action_name.to_s : nil
@@ -240,7 +284,7 @@ module Idempotentable
       return idempotency_execute_and_store(store, cache_key, rule, fingerprint, token, &)
     end
 
-    record = FreshRead.read(store, cache_key)
+    record = idempotency_fresh_read(store, cache_key)
     return idempotency_resolve_existing(record, rule, fingerprint) unless record.nil?
 
     # A lost claim with nothing to read back: either the holder's lock
@@ -259,7 +303,7 @@ module Idempotentable
     # window: a key claimed AND released again between our two reads
     # still reads as an outage — a spurious, retry-safe 503 under
     # :reject, a run without a claim under :proceed.
-    record = FreshRead.read(store, cache_key)
+    record = idempotency_fresh_read(store, cache_key)
     return idempotency_resolve_existing(record, rule, fingerprint) unless record.nil?
 
     idempotency_store_unavailable(rule, &)
@@ -278,7 +322,7 @@ module Idempotentable
   # shortcut: read-then-write/delete is not atomic (one store round trip);
   # upgrade if a store offers compare-and-delete.
   def idempotency_claim_held?(store, cache_key, token)
-    record = FreshRead.read(store, cache_key)
+    record = idempotency_fresh_read(store, cache_key)
     record.is_a?(Hash) && record["token"] == token
   end
 
@@ -323,7 +367,7 @@ module Idempotentable
   # overwritten; a free key or another request's in-flight claim is still ours to fill
   # (that request then fails to release it: its token no longer matches).
   def idempotency_store_done(store, cache_key, record, ttl)
-    current = FreshRead.read(store, cache_key)
+    current = idempotency_fresh_read(store, cache_key)
     return if current.is_a?(Hash) && current["state"] == "done"
 
     store.write(cache_key, record, expires_in: ttl)
