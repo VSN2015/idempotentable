@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="590" viewBox="0 0 1200 590" role="img" aria-labelledby="title desc">
+  <title id="title">Request lifecycle</title>
+  <desc id="desc">Three steps: validate the key (400 if missing or invalid), claim it atomically (if the claim is lost: replay a completed response, 409 while in flight, 422 for a different payload, 503 when the store is down), then run the action (2xx to 4xx cached for ttl, 5xx or an exception releases the claim).</desc>
+
+  <rect width="1200" height="590" rx="24" fill="#0F1115"/>
+
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <g transform="translate(48 56)">
+      <rect width="352" height="112" rx="14" fill="#171A20" stroke="#2A2E36"/>
+      <text x="24" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#E5484D">01</text>
+      <text x="24" y="68" font-size="26" font-weight="700" fill="#F4F1EA">Validate the key</text>
+      <text x="24" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#8A8F98">Idempotency-Key header</text>
+    </g>
+    <g transform="translate(424 56)">
+      <rect width="352" height="112" rx="14" fill="#171A20" stroke="#2A2E36"/>
+      <text x="24" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#E5484D">02</text>
+      <text x="24" y="68" font-size="26" font-weight="700" fill="#F4F1EA">Claim it atomically</text>
+      <text x="24" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#8A8F98">write unless_exist: true</text>
+    </g>
+    <g transform="translate(800 56)">
+      <rect width="352" height="112" rx="14" fill="#171A20" stroke="#E5484D" stroke-opacity="0.6"/>
+      <text x="24" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#E5484D">03</text>
+      <text x="24" y="68" font-size="26" font-weight="700" fill="#F4F1EA">Run the action</text>
+      <text x="24" y="96" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#8A8F98">your controller code</text>
+    </g>
+    <g stroke="#8A8F98" stroke-width="2" fill="none">
+      <path d="M402 112 h20 M414 105 l8 7 l-8 7"/>
+      <path d="M778 112 h20 M790 105 l8 7 l-8 7"/>
+    </g>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#8A8F98">
+      <text x="48" y="226">rejected</text>
+      <text x="424" y="226">claim lost → read record</text>
+      <text x="800" y="226">claim won</text>
+    </g>
+    <g stroke="#2A2E36" stroke-width="2">
+      <line x1="48" y1="240" x2="400" y2="240"/>
+      <line x1="424" y1="240" x2="776" y2="240"/>
+      <line x1="800" y1="240" x2="1152" y2="240"/>
+    </g>
+
+    <g transform="translate(48 260)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#E5484D">400</text>
+      <text x="96" y="38" font-size="20" fill="#F4F1EA">key missing</text>
+    </g>
+    <g transform="translate(48 336)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#E5484D">400</text>
+      <text x="96" y="38" font-size="20" fill="#F4F1EA">key invalid</text>
+    </g>
+
+    <g transform="translate(424 260)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#4CC38A">↺</text>
+      <text x="96" y="38" font-size="20" fill="#F4F1EA">replay, same payload</text>
+    </g>
+    <g transform="translate(424 336)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#F5A524">409</text>
+      <text x="96" y="38" font-size="20" fill="#F4F1EA">still in flight</text>
+    </g>
+    <g transform="translate(424 412)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#E5484D">422</text>
+      <text x="96" y="38" font-size="20" fill="#F4F1EA">key reused, new payload</text>
+    </g>
+    <g transform="translate(424 488)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#F5A524">503</text>
+      <text x="96" y="38" font-size="20" fill="#F4F1EA">store unreachable</text>
+    </g>
+
+    <g transform="translate(800 260)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#4CC38A">2–4xx</text>
+      <text x="128" y="38" font-size="20" fill="#F4F1EA">cached for ttl</text>
+    </g>
+    <g transform="translate(800 336)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#8A8F98">5xx</text>
+      <text x="128" y="38" font-size="20" fill="#F4F1EA">claim released</text>
+    </g>
+    <g transform="translate(800 412)">
+      <rect width="352" height="62" rx="12" fill="#171A20"/>
+      <text x="20" y="39" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700" fill="#8A8F98">raise</text>
+      <text x="128" y="38" font-size="20" fill="#F4F1EA">claim released</text>
+    </g>
+  </g>
+</svg>
