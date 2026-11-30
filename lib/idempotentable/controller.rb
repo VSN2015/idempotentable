@@ -1,4 +1,5 @@
 require "active_support/concern"
+require "active_support/notifications"
 require "active_support/core_ext/class/attribute"
 require "digest"
 require "json"
@@ -53,7 +54,11 @@ require "securerandom"
 # reliable way for the around filter to detect a halted inner chain.
 # Likewise set `lock_ttl:` above the worst-case duration of the slowest
 # declared action — if the action outlasts the claim, a concurrent retry
-# can win the expired key and execute the action a second time.
+# can win the expired key and execute the action a second time. Likewise,
+# if the store rejects the final "done" write (Rails' Redis and memcached
+# stores swallow errors and return false; memcached refuses items over 1MB),
+# the claim is left in place and a retry after `lock_ttl:` re-runs the action:
+# subscribe to "store_write_failed.idempotentable" (payload: key) to alert on it.
 module Idempotentable
   extend ActiveSupport::Concern
 
@@ -98,8 +103,9 @@ module Idempotentable
     # `on_store_unavailable:` what to do when the store cannot be reached:
     # `:reject` (default) answers 503 "idempotency_store_unavailable"
     # without running the action; `:proceed` runs it WITHOUT
-    # deduplication. Each call appends a rule; the first rule listing the
-    # current action wins.
+    # deduplication. Each call appends a rule; the most recently declared
+    # rule listing the current action wins, so a subclass can re-declare an
+    # inherited action.
     #
     # Why fail closed by default: this concern guards the requests a
     # client retries precisely because a duplicate is harmful — charges,
@@ -257,7 +263,7 @@ module Idempotentable
     action = respond_to?(:action_name) ? action_name.to_s : nil
     return nil unless action
 
-    self.class.idempotency_rules.find { |rule| rule[:actions].include?(action) }
+    self.class.idempotency_rules.reverse_each.find { |rule| rule[:actions].include?(action) }
   end
 
   def idempotency_handle_missing_key(rule, &)
@@ -370,7 +376,19 @@ module Idempotentable
     current = idempotency_fresh_read(store, cache_key)
     return if current.is_a?(Hash) && current["state"] == "done"
 
-    store.write(cache_key, record, expires_in: ttl)
+    idempotency_report_write_failure(cache_key) unless store.write(cache_key, record, expires_in: ttl)
+  end
+
+  # Falsy write = the store dropped the record (see the header comment). The
+  # client's response is unchanged; this only makes the loss observable.
+  def idempotency_report_write_failure(cache_key)
+    ActiveSupport::Notifications.instrument("store_write_failed.idempotentable", key: cache_key)
+    return unless respond_to?(:logger, true) && logger
+
+    logger.warn("Idempotentable: could not store the response for #{cache_key}; " \
+                "a retry after lock_ttl will re-run the action")
+  rescue StandardError
+    nil # a raising subscriber or logger must not turn the rendered response into a 500
   end
 
   # The rule's allow-listed headers that the action actually set, as a
@@ -441,7 +459,9 @@ module Idempotentable
   end
 
   def idempotency_store!
-    store = self.class.idempotency_store || Idempotentable.resolved_store
+    store = self.class.idempotency_store
+    store = store.call if store.respond_to?(:call)
+    store ||= Idempotentable.resolved_store
     return store if store
 
     raise ArgumentError,
