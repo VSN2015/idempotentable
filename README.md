@@ -88,7 +88,7 @@ idempotent_actions(*actions, ttl: 86_400, lock_ttl: 60, header: "Idempotency-Key
                    headers: Idempotentable::DEFAULT_REPLAY_HEADERS, on_store_unavailable: :reject)
 ```
 
-May be called multiple times to register rules with independent options; the first rule listing the current action wins. All arguments are validated at class-load time (`ArgumentError`, messages prefixed `Idempotentable:`).
+May be called multiple times to register rules with independent options; the most recently declared rule listing the current action wins (so a subclass can re-declare an inherited action). All arguments are validated at class-load time (`ArgumentError`, messages prefixed `Idempotentable:`).
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -149,6 +149,7 @@ These four can bite in production:
 
 - **Multipart endpoints need a custom fingerprint.** `ActionDispatch::Http::UploadedFile` stringifies with its object id, so a retried upload never matches and gets a spurious 422. Override `idempotency_fingerprint` to digest stable parts (e.g. `params[:file]&.original_filename`).
 - **Store outages fail closed.** Rails' Redis and memcached stores swallow connection errors, which looks like "someone else holds the key". A lost claim with nothing to read back is retried once; only nil on both reads means the store is down, answered 503 `idempotency_store_unavailable`. A key claimed and released between the two reads still reads as an outage (a spurious, retry-safe 503 under `:reject`; under `:proceed` a concurrent duplicate is possible in that narrow window), and a stored value that cannot be deserialized gives 503 until its TTL expires. `:reject` is the default because a 503 costs only latency while running a possibly-already-run request risks a double charge; use `:proceed` where a duplicate is merely noise.
+- **A rejected "done" write is observable, not recoverable.** If the store drops the final record (memcached refuses items over 1MB; Rails' Redis/memcached stores return false on errors), the claim stays and a retry after `lock_ttl:` re-runs the action. The client response is unchanged; subscribe to `store_write_failed.idempotentable` (payload `key:`) to alert on it. The controller's `logger`, if any, also gets a warning.
 - **5xx responses and exceptions are retryable.** They release the claim and are never cached; only 2xx-4xx are replayed. `rescue_from` responses are never cached either.
 - **Replayed headers are an allow-list.** Add app-specific ones (`headers: Idempotentable::DEFAULT_REPLAY_HEADERS + %w[X-Resource-Version]`) rather than widening to everything.
 - **Response bodies live in your cache for `ttl`.** Large responses consume cache memory accordingly.
