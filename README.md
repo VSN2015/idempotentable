@@ -97,7 +97,7 @@ May be called multiple times to register rules with independent options; the mos
 | `lock_ttl:` | Duration or Integer | `1.minute` | Lifetime of the in-flight claim; short so a crashed worker cannot wedge a key until `ttl`. |
 | `header:` | `String` | `"Idempotency-Key"` | Request header carrying the key. |
 | `required:` | `true`/`false` | `false` | `true` rejects a missing key with 400; `false` lets keyless requests through untouched. |
-| `headers:` | `Array<String>` | `%w[Location Content-Location ETag Last-Modified Link]` | Response headers captured with the response and set again on replay, so a replayed `201` still carries its `Location`. Matched case-insensitively and stored under the allow-list's casing. `Set-Cookie`, `Date`, request ids and rate-limit headers describe the original exchange and are never replayed. `[]` disables capture. |
+| `headers:` | `Array<String>` | `%w[Location Content-Location ETag Last-Modified Link Content-Disposition]` | Response headers captured with the response and set again on replay, so a replayed `201` still carries its `Location` and a replayed download its filename. Matched case-insensitively and stored under the allow-list's casing. `Set-Cookie`, `Date`, request ids and rate-limit headers describe the original exchange and are never replayed. `[]` disables capture. |
 | `on_store_unavailable:` | `:reject` / `:proceed` | `:reject` | `:reject` answers 503 and does not run the action; `:proceed` runs it without deduplication. |
 
 <details>
@@ -117,7 +117,7 @@ May be called multiple times to register rules with independent options; the mos
 <details>
 <summary><b>Rendering errors</b></summary>
 
-Errors render through the controller's `render_error(message:, status:, code:)` when it has one (any gem's, public or private; `status` is a Symbol), else a built-in `{ success: false, error: { message, code } }` envelope.
+Errors render through the controller's `render_error(message:, status:, code:)` when it has one with that keyword signature (any gem's, public or private; `status` is a Symbol; a helper with another signature, e.g. `render_error(message, status = :bad_request)`, is ignored), else a built-in `{ success: false, error: { message, code } }` envelope.
 
 </details>
 
@@ -137,7 +137,7 @@ There is no in-process default on purpose: the first keyed request raises `Argum
 
 ## Before you ship
 
-These four can bite in production:
+These can bite in production:
 
 - **The default scope is not per-user.** Cache keys contain no principal, so if clients choose their own keys, two users posting identical params under the same key collide: the second gets the first's cached response, including its `Location`. Override `idempotency_scope`: `def idempotency_scope = "#{super}:#{current_user&.id}"`.
 - **Declare halting filters first.** Declare authentication/authorization `before_action`s (and any throttling) before including this concern. A filter running inside the around filter that halts with 401/403 has that response cached and replayed for the full `ttl:`.
@@ -150,6 +150,7 @@ These four can bite in production:
 - **Multipart endpoints need a custom fingerprint.** `ActionDispatch::Http::UploadedFile` stringifies with its object id, so a retried upload never matches and gets a spurious 422. Override `idempotency_fingerprint` to digest stable parts (e.g. `params[:file]&.original_filename`).
 - **Store outages fail closed.** Rails' Redis and memcached stores swallow connection errors, which looks like "someone else holds the key". A lost claim with nothing to read back is retried once; only nil on both reads means the store is down, answered 503 `idempotency_store_unavailable`. A key claimed and released between the two reads still reads as an outage (a spurious, retry-safe 503 under `:reject`; under `:proceed` a concurrent duplicate is possible in that narrow window), and a stored value that cannot be deserialized gives 503 until its TTL expires. `:reject` is the default because a 503 costs only latency while running a possibly-already-run request risks a double charge; use `:proceed` where a duplicate is merely noise.
 - **A rejected "done" write is observable, not recoverable.** If the store drops the final record (memcached refuses items over 1MB; Rails' Redis/memcached stores return false on errors), the claim stays and a retry after `lock_ttl:` re-runs the action. The client response is unchanged; subscribe to `store_write_failed.idempotentable` (payload `key:`) to alert on it. The controller's `logger`, if any, also gets a warning.
+- **Streamed responses are not cached.** An action that only writes to `response.stream` (`ActionController::Live`) has drained its body to the client, so there is nothing to store (`render`, `head`, `redirect_to` and `send_*` in a Live controller are cached normally): the claim is released, `store_write_failed.idempotentable` fires, and a retry re-runs the action.
 - **5xx responses and exceptions are retryable.** They release the claim and are never cached; only 2xx-4xx are replayed. `rescue_from` responses are never cached either.
 - **Replayed headers are an allow-list.** Add app-specific ones (`headers: Idempotentable::DEFAULT_REPLAY_HEADERS + %w[X-Resource-Version]`) rather than widening to everything.
 - **Response bodies live in your cache for `ttl`.** Large responses consume cache memory accordingly.
