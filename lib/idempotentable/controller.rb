@@ -28,8 +28,9 @@ require "securerandom"
 #                   `X-Idempotency-Replayed: true`, along with the
 #                   allow-listed response headers captured from the original
 #                   (`headers:`, default Location / Content-Location / ETag /
-#                   Last-Modified / Link — so a replayed 201 still says where
-#                   the resource lives; `headers: []` disables capture).
+#                   Last-Modified / Link / Content-Disposition — so a replayed
+#                   201 still says where the resource lives and a replayed
+#                   download keeps its filename; `headers: []` disables capture).
 #   * in flight  -> 409 with code "idempotency_conflict" and `Retry-After`.
 #   * same key, different request payload -> 422 "idempotency_key_reuse"
 #     (override `idempotency_fingerprint` to customize payload matching).
@@ -59,6 +60,10 @@ require "securerandom"
 # stores swallow errors and return false; memcached refuses items over 1MB),
 # the claim is left in place and a retry after `lock_ttl:` re-runs the action:
 # subscribe to "store_write_failed.idempotentable" (payload: key) to alert on it.
+# An action that only writes `response.stream` (ActionController::Live) is
+# never cached: its body is already gone, so the claim is released and the
+# same notification fires. render/head/redirect_to/send_* in a Live controller
+# are cached as usual.
 module Idempotentable
   extend ActiveSupport::Concern
 
@@ -68,7 +73,7 @@ module Idempotentable
   # replay. Deliberately an allow-list: Set-Cookie, Date, request ids and
   # rate-limit headers describe the ORIGINAL exchange and must not be
   # replayed.
-  DEFAULT_REPLAY_HEADERS = %w[Location Content-Location ETag Last-Modified Link].freeze
+  DEFAULT_REPLAY_HEADERS = %w[Location Content-Location ETag Last-Modified Link Content-Disposition].freeze
   IGNORED_FINGERPRINT_KEYS = %w[controller action format].freeze
   STORE_UNAVAILABLE_POLICIES = %i[reject proceed].freeze
   # Seconds a client is told to wait after a 503 idempotency_store_unavailable.
@@ -91,6 +96,19 @@ module Idempotentable
     class_attribute :idempotency_rules, instance_accessor: false, default: []
     class_attribute :idempotency_store, instance_accessor: false, default: nil
     around_action :enforce_idempotency
+    # The public override points below would otherwise be routable actions.
+    extend NonRoutable if respond_to?(:action_methods)
+  end
+
+  # Hides the concern's public override points from `action_methods` (they must
+  # stay public: apps override them and specs call them directly).
+  module NonRoutable
+    def action_methods
+      methods = super
+      @idempotency_action_methods = [methods, methods - Idempotentable.public_instance_methods(false).map(&:to_s)] \
+        unless @idempotency_action_methods&.first.equal?(methods) # Rails memoizes `methods`; so do we
+      @idempotency_action_methods.last.freeze
+    end
   end
 
   module ClassMethods
@@ -212,7 +230,7 @@ module Idempotentable
     options = { body: record["body"], status: record["status"] }
     options[:content_type] = record["content_type"] if record["content_type"]
     result = render(options)
-    restore_idempotency_content_type_header(record["content_type_header"])
+    restore_idempotency_content_type_header(record)
     result
   end
 
@@ -221,11 +239,8 @@ module Idempotentable
   def idempotency_error_response(message:, status:, code:)
     return unless respond_to?(:response) && response
 
-    # respond_to?(..., true) because render_error is very often private (the
-    # idiomatic way to keep a helper from becoming a routable action) or a
-    # helper_method; a public-only check would silently skip it.
-    if respond_to?(:render_error, true)
-      send(:render_error, message: message, code: code, status: status)
+    if idempotency_render_error_delegate?
+      send(:render_error, message: message, code: code, status: idempotency_renderable_status(status))
     else
       error = { message: message }
       error[:code] = code if code
@@ -234,6 +249,23 @@ module Idempotentable
   end
 
   private
+
+  # respond_to?(..., true) because render_error is very often private (the
+  # idiomatic way to keep a helper from becoming a routable action) or a
+  # helper_method; a public-only check would silently skip it. A same-named
+  # helper with another signature (`render_error(message, status = :bad_request)`)
+  # would take our kwargs as its `message` and answer 400 for everything, so
+  # delegate only when it accepts message:, status: and code:.
+  def idempotency_render_error_delegate?
+    return false unless respond_to?(:render_error, true)
+
+    parameters = method(:render_error).parameters
+    types = parameters.map(&:first)
+    # a bare *args (method_missing, forwarding wrappers) is passed through untouched
+    return true if types.include?(:keyrest) || types == [:rest]
+
+    %i[message status code].all? { |name| parameters.include?([:key, name]) || parameters.include?([:keyreq, name]) }
+  end
 
   # The status to hand to `render`: a renamed symbol the running Rack no longer
   # lists becomes its new name; everything else (an Integer, a symbol Rack
@@ -360,6 +392,13 @@ module Idempotentable
     status = idempotency_response_status
     return idempotency_release(store, cache_key, token) if status >= 500
 
+    # An action that only wrote response.stream has already drained its body to
+    # the client; caching it would replay an empty 200.
+    if idempotency_response_streamed?
+      idempotency_release(store, cache_key, token)
+      return idempotency_report_write_failure(cache_key, "the response was streamed, so it is not cached")
+    end
+
     record = { "state" => "done", "status" => status, "body" => idempotency_response_body,
                "content_type" => idempotency_response_content_type, "fingerprint" => fingerprint }
     content_type_header = idempotency_response_content_type_header
@@ -377,16 +416,18 @@ module Idempotentable
     return if current.is_a?(Hash) && current["state"] == "done"
 
     idempotency_report_write_failure(cache_key) unless store.write(cache_key, record, expires_in: ttl)
+  rescue StandardError
+    # The action already ran and rendered; a raise here would 500 it and tell the client to re-execute.
+    idempotency_report_write_failure(cache_key)
   end
 
   # Falsy write = the store dropped the record (see the header comment). The
   # client's response is unchanged; this only makes the loss observable.
-  def idempotency_report_write_failure(cache_key)
+  def idempotency_report_write_failure(cache_key, outcome = "a retry after lock_ttl will re-run the action")
     ActiveSupport::Notifications.instrument("store_write_failed.idempotentable", key: cache_key)
     return unless respond_to?(:logger, true) && logger
 
-    logger.warn("Idempotentable: could not store the response for #{cache_key}; " \
-                "a retry after lock_ttl will re-run the action")
+    logger.warn("Idempotentable: could not store the response for #{cache_key}; #{outcome}")
   rescue StandardError
     nil # a raising subscriber or logger must not turn the rendered response into a 500
   end
@@ -398,7 +439,7 @@ module Idempotentable
 
     rule[:headers].each_with_object({}) do |name, captured|
       value = idempotency_header_value(name)
-      captured[name] = value.to_s unless value.nil?
+      captured[name] = value.is_a?(Array) ? value.map(&:to_s) : value.to_s unless value.nil? # Rack 3 allows Array values
     end
   end
 
@@ -443,7 +484,7 @@ module Idempotentable
     claimed_at = record.is_a?(Hash) ? record["claimed_at"] : nil
     return rule[:lock_ttl] unless claimed_at
 
-    [rule[:lock_ttl] - (Time.now.to_i - claimed_at.to_i), 1].max
+    (rule[:lock_ttl] - (Time.now.to_i - claimed_at.to_i)).clamp(1, rule[:lock_ttl]) # skew must not exceed the lock
   end
 
   def read_idempotency_header(rule)
@@ -477,10 +518,27 @@ module Idempotentable
     response.status.to_i
   end
 
+  # Committed with no controller-level body: the action wrote response.stream
+  # itself. In Live, render/head/redirect_to also commit, but they set
+  # `response_body`, so they stay cacheable; send_file commits without one,
+  # but its FileBody (`to_path`) re-reads the file, unlike a drained Live buffer.
+  def idempotency_response_streamed?
+    respond_to?(:response) && response.respond_to?(:committed?) && response.committed? &&
+      respond_to?(:response_body) && response_body.nil? &&
+      !(response.respond_to?(:stream) && response.stream.respond_to?(:to_path))
+  end
+
   def idempotency_response_body
     return nil unless respond_to?(:response) && response.respond_to?(:body)
+    # response.body pops the Live queue the server thread is draining; the
+    # controller's own body parts are untouched by that.
+    return idempotency_controller_body if response.respond_to?(:committed?) && response.committed? && response_body.respond_to?(:each)
 
     response.body
+  end
+
+  def idempotency_controller_body
+    response_body.enum_for(:each).to_a.join
   end
 
   def idempotency_response_content_type
@@ -510,11 +568,16 @@ module Idempotentable
 
   # Put the recorded header back after render set its own. Rails only
   # fills in a default Content-Type at commit when none is set, so the
-  # exact original survives to the wire.
-  def restore_idempotency_content_type_header(header)
-    return if header.nil? || header.to_s.empty? || !response.respond_to?(:set_header)
-
-    response.set_header("Content-Type", header.to_s)
+  # exact original survives to the wire. A record with no Content-Type at all
+  # (a redirect: Rails fills it in at commit) must not keep the text/plain
+  # that `render(body:)` just invented, so drop it and let the commit default apply.
+  def restore_idempotency_content_type_header(record)
+    header = record["content_type_header"]
+    if header.nil? || header.to_s.empty?
+      response.delete_header("Content-Type") if record["content_type"].nil? && response.respond_to?(:delete_header)
+    elsif response.respond_to?(:set_header)
+      response.set_header("Content-Type", header.to_s)
+    end
   end
 
   def emit_idempotency_key_header(key)
