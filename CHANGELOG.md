@@ -2,6 +2,10 @@
 
 ### Fixed
 
+- A response body that is not a String (e.g. `self.response_body = Enumerator.new { ... }` on Rails 8, where `response.body` is the stream object) no longer leaves the key in flight until `lock_ttl:`: it is not cached, the claim is released and `store_write_failed.idempotentable` fires.
+- An exception while reading the response after the action completed no longer leaves the key locked; the claim is released.
+- A store that raises (instead of returning false/nil) while claiming or reading now yields the documented 503 `idempotency_store_unavailable` (or runs the action under `on_store_unavailable: :proceed`) rather than a 500, and the error is logged. Exceptions from the action itself are untouched. A store with the wrong API (`NoMethodError`, `ArgumentError`, `TypeError`) still raises. A raising store during release no longer masks the action's exception; it is reported via `store_write_failed.idempotentable`.
+- `response.stream.write` outside `ActionController::Live` is buffered, not streamed: the response is cached and replayed instead of re-running the action on retry.
 - A rejected final "done" write (the store returned a falsy value) is no longer silent: it emits `store_write_failed.idempotentable` (payload `key:`) and warns via the controller's `logger`. The claim is still left behind, so a retry after `lock_ttl:` re-runs the action.
 - `self.idempotency_store = -> { Rails.cache }` on a controller now resolves the Proc, as `Idempotentable.store` already did.
 - An app `render_error` with another signature (e.g. `render_error(message, status = :bad_request)`) is no longer called with our keywords, which turned every 409/422/503 into a 400. Only a `render_error` accepting `message:`, `status:` and `code:` (or `**opts`) is used; otherwise the built-in envelope renders. The status it receives is now the Rack-renderable symbol (`:unprocessable_content` on Rack >= 3.1), as in the built-in envelope.

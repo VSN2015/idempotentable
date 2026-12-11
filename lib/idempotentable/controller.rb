@@ -64,6 +64,11 @@ require "securerandom"
 # never cached: its body is already gone, so the claim is released and the
 # same notification fires. render/head/redirect_to/send_* in a Live controller
 # are cached as usual.
+# A body that is not a String (e.g. `self.response_body = Enumerator.new {}`
+# on Rails 8) is not cached either: the claim is released and the same
+# notification fires. Outside Live, `response.stream.write` is buffered and cached.
+# A store that RAISES (rather than returning false/nil) before the action runs is
+# treated as unavailable (503, or `on_store_unavailable: :proceed`) and logged.
 module Idempotentable
   extend ActiveSupport::Concern
 
@@ -318,12 +323,31 @@ module Idempotentable
     fingerprint = idempotency_fingerprint
     emit_idempotency_key_header(key)
 
-    if (token = idempotency_claim(store, cache_key, rule, fingerprint))
-      return idempotency_execute_and_store(store, cache_key, rule, fingerprint, token, &)
+    # A store that raises (instead of returning false/nil like Rails' stores) is an outage too.
+    # Only this phase is guarded; the action runs after the rescue, so its own
+    # exceptions never carry the store error as `cause`.
+    token, record, store_error = begin
+      idempotency_acquire(store, cache_key, rule, fingerprint)
+    rescue NameError, ArgumentError, TypeError
+      raise # a store with the wrong API is a bug to surface, not an outage
+    rescue StandardError => e
+      [nil, nil, e]
     end
+    idempotency_report_store_error(store_error) if store_error
+    return idempotency_execute_and_store(store, cache_key, rule, fingerprint, token, &) if token
+    return idempotency_resolve_existing(record, rule, fingerprint) unless record.nil?
+
+    idempotency_store_unavailable(rule, &)
+  end
+
+  # Returns [token, nil] when this request won the claim, [nil, record] when
+  # the key already holds a record, [nil, nil] when the store looks dead.
+  def idempotency_acquire(store, cache_key, rule, fingerprint)
+    token = idempotency_claim(store, cache_key, rule, fingerprint)
+    return [token, nil] if token
 
     record = idempotency_fresh_read(store, cache_key)
-    return idempotency_resolve_existing(record, rule, fingerprint) unless record.nil?
+    return [nil, record] unless record.nil?
 
     # A lost claim with nothing to read back: either the holder's lock
     # expired in between (rare), or the store is unreachable — Rails'
@@ -332,19 +356,23 @@ module Idempotentable
     # so a cache outage turned every keyed request into a permanent
     # "in progress". Claim once more to tell the two apart: a freed key
     # is won, a dead store fails again.
-    if (token = idempotency_claim(store, cache_key, rule, fingerprint))
-      return idempotency_execute_and_store(store, cache_key, rule, fingerprint, token, &)
-    end
+    token = idempotency_claim(store, cache_key, rule, fingerprint)
+    return [token, nil] if token
 
     # ...unless someone else re-claimed the freed key in between: read
     # again, and only nil on BOTH reads counts as an outage. Residual
     # window: a key claimed AND released again between our two reads
     # still reads as an outage — a spurious, retry-safe 503 under
     # :reject, a run without a claim under :proceed.
-    record = idempotency_fresh_read(store, cache_key)
-    return idempotency_resolve_existing(record, rule, fingerprint) unless record.nil?
+    [nil, idempotency_fresh_read(store, cache_key)]
+  end
 
-    idempotency_store_unavailable(rule, &)
+  def idempotency_report_store_error(error)
+    return unless respond_to?(:logger, true) && logger
+
+    logger.warn("Idempotentable: store raised #{error.class}: #{error.message}; treating it as unavailable")
+  rescue StandardError
+    nil # a raising logger must not turn the outage response into a 500
   end
 
   # Returns this request's claim token, or nil when the key is already held.
@@ -366,6 +394,9 @@ module Idempotentable
 
   def idempotency_release(store, cache_key, token)
     store.delete(cache_key) if idempotency_claim_held?(store, cache_key, token)
+  rescue StandardError
+    # Runs in an ensure: a raising store must not mask the action's own exception.
+    idempotency_report_write_failure(cache_key, "could not release the claim; retries get 409 until lock_ttl")
   end
 
   # on_store_unavailable: :reject (default) — fail closed with a 503 and
@@ -380,32 +411,40 @@ module Idempotentable
 
   def idempotency_execute_and_store(store, cache_key, rule, fingerprint, token)
     emit_idempotency_replayed_header(false)
-    completed = false
+    record = reason = nil
     begin
       yield
-      completed = true
+      record, reason = idempotency_cacheable_record(rule, fingerprint)
     ensure
-      # Covers raise and throw alike, so a retry can re-execute.
-      idempotency_release(store, cache_key, token) unless completed
+      # Covers raise and throw alike (including a raise while reading the response),
+      # so a retry can re-execute. Anything not cached is released.
+      idempotency_release(store, cache_key, token) unless record
     end
 
+    idempotency_report_write_failure(cache_key, reason) if reason
+    idempotency_store_done(store, cache_key, record, rule[:ttl]) if record
+  end
+
+  # [record, nil] to cache, [nil, reason] to release and report, nil to release silently (5xx).
+  def idempotency_cacheable_record(rule, fingerprint)
     status = idempotency_response_status
-    return idempotency_release(store, cache_key, token) if status >= 500
+    return nil if status >= 500
 
     # An action that only wrote response.stream has already drained its body to
     # the client; caching it would replay an empty 200.
-    if idempotency_response_streamed?
-      idempotency_release(store, cache_key, token)
-      return idempotency_report_write_failure(cache_key, "the response was streamed, so it is not cached")
-    end
+    return [nil, "the response was streamed, so it is not cached"] if idempotency_response_streamed?
 
-    record = { "state" => "done", "status" => status, "body" => idempotency_response_body,
+    body = idempotency_response_body
+    # Rails 8 hands back the stream object itself; it can't be serialized and must not be consumed.
+    return [nil, "the response body is not a String, so it is not cached"] unless body.nil? || body.is_a?(String)
+
+    record = { "state" => "done", "status" => status, "body" => body,
                "content_type" => idempotency_response_content_type, "fingerprint" => fingerprint }
     content_type_header = idempotency_response_content_type_header
     record["content_type_header"] = content_type_header if content_type_header
     headers = idempotency_response_headers(rule)
     record["headers"] = headers unless headers.empty?
-    idempotency_store_done(store, cache_key, record, rule[:ttl])
+    [record, nil]
   end
 
   # A retry's DONE record (our claim expired and it completed first) must not be
@@ -518,14 +557,19 @@ module Idempotentable
     response.status.to_i
   end
 
-  # Committed with no controller-level body: the action wrote response.stream
-  # itself. In Live, render/head/redirect_to also commit, but they set
+  # Live only: committed with no controller-level body: the action wrote response.stream
+  # itself. Outside Live the stream is buffered and response.body still reads it.
+  # In Live, render/head/redirect_to also commit, but they set
   # `response_body`, so they stay cacheable; send_file commits without one,
   # but its FileBody (`to_path`) re-reads the file, unlike a drained Live buffer.
   def idempotency_response_streamed?
-    respond_to?(:response) && response.respond_to?(:committed?) && response.committed? &&
+    idempotency_live? && response.respond_to?(:committed?) && response.committed? &&
       respond_to?(:response_body) && response_body.nil? &&
       !(response.respond_to?(:stream) && response.stream.respond_to?(:to_path))
+  end
+
+  def idempotency_live?
+    defined?(ActionController::Live) ? is_a?(ActionController::Live) : false
   end
 
   def idempotency_response_body
